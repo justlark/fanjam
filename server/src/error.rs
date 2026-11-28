@@ -41,6 +41,9 @@ pub enum Error {
     #[error("No custom domain is configured for this environment.")]
     NoEnvDomain,
 
+    #[error("Invalid timezone. This must be an IANA timezone identifier (e.g. America/New_York).")]
+    InvalidTimezone,
+
     #[error("The submitted schedule is invalid.")]
     InvalidSchedule,
 
@@ -69,6 +72,7 @@ impl Error {
             Error::InvalidDomain(_) => StatusCode::BAD_REQUEST,
             Error::DomainInUse => StatusCode::CONFLICT,
             Error::NoEnvDomain => StatusCode::NOT_FOUND,
+            Error::InvalidTimezone => StatusCode::BAD_REQUEST,
             Error::InvalidSchedule => StatusCode::BAD_REQUEST,
             Error::ScheduleNotFound => StatusCode::NOT_FOUND,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,

@@ -16,7 +16,8 @@ mod n11;
 
 pub use super::client::Client;
 pub use common::{
-    BaseId, Migration, MigrationContext, TableId, TableIds, TableInfo, Version, list_tables,
+    BaseId, ColumnId, EditColumnRequest, Migration, MigrationContext, TableId, TableIds, TableInfo,
+    Version, edit_columns, list_tables,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

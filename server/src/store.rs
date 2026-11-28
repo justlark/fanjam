@@ -1088,10 +1088,32 @@ impl Store {
             });
         }
 
+        // A migration may add date/time columns, so make sure they're in the configured timezone.
+        self.sync_column_timezones(self.env_config.timezone.as_deref())
+            .await
+            .map_err(|err| {
+                Error::Internal(anyhow::anyhow!(
+                    "Migrations were applied, but updating the timezone of the date/time columns in NocoDB failed. Apply migrations again to retry: {err:#}"
+                ))
+            })?;
+
         Ok(MigrationChange {
             old_version,
             new_version,
         })
+    }
+
+    // Set the timezone of the date/time columns in NocoDB. We take the timezone as a parameter
+    // rather than reading it from the stored config, because KV reads may be stale immediately
+    // after the config is updated.
+    pub async fn sync_column_timezones(&self, timezone: Option<&str>) -> anyhow::Result<()> {
+        noco::sync_column_timezones(
+            &self.noco_client,
+            &self.base_id,
+            timezone,
+            (&self.env_name).into(),
+        )
+        .await
     }
 
     #[worker::send]

@@ -6,7 +6,7 @@
   },
   {
     "key": "timezone",
-    "help": "The timezone for localizing dates and times in the application. This is an IANA timezone identifier (e.g. America/New_York). If null, dates and times are localized to the user's local timezone.",
+    "help": "The timezone for localizing dates and times in the application. This is also the timezone that dates and times are displayed and entered in in the NocoDB dashboard. This is an IANA timezone identifier (e.g. America/New_York). If null, dates and times are localized to the user's local timezone.",
     "sensitive": false
   },
   {

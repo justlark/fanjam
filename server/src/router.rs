@@ -39,7 +39,7 @@ use crate::{
     error::Error,
     http::http_headers_from_object,
     kv, log, neon,
-    noco::{self, ApiToken, MigrationState},
+    noco::{self, ApiToken, ExistingMigrationState, MigrationState},
     push, sql,
     store::{CacheWrite, MigrationChange, Store, refresh_ahead},
     url,
@@ -535,6 +535,8 @@ async fn post_base(
         .await
         .map_err(Error::Internal)?;
 
+    let timezone = env_config.timezone.clone();
+
     let noco_client = noco::Client::new(dash_origin.clone(), api_token);
     let neon_client = neon::Client::new();
     let db_client = sql::Client::connect(
@@ -579,10 +581,23 @@ async fn post_base(
 
     let migrator = noco::Migrator::new(&noco_client, &neon_client, &db_client);
 
-    migrator
+    let ExistingMigrationState { base_id, .. } = migrator
         .migrate(&env_name, migration_state)
         .await
         .map_err(Error::Internal)?;
+
+    noco::sync_column_timezones(
+        &noco_client,
+        &base_id,
+        timezone.as_deref(),
+        (&env_name).into(),
+    )
+    .await
+    .map_err(|err| {
+        Error::Internal(anyhow::anyhow!(
+            "The base was created, but updating the timezone of the date/time columns in NocoDB failed. Save the config again to retry: {err:#}"
+        ))
+    })?;
 
     Ok(StatusCode::CREATED)
 }
@@ -736,6 +751,12 @@ async fn put_admin_config(
     Path(env_name): Path<EnvName>,
     Json(config): Json<Config>,
 ) -> Result<NoContent, ErrorResponse> {
+    if let Some(timezone) = &config.timezone
+        && !is_valid_timezone(timezone)
+    {
+        Err(Error::InvalidTimezone)?;
+    }
+
     kv::put_env_config(&state.kv, &env_name, &config)
         .await
         .map_err(Error::Internal)?;
@@ -744,7 +765,45 @@ async fn put_admin_config(
     // until the TTL lapsed.
     purge_env_cache(&env_name).await;
 
+    // Keep the timezone of the date/time columns in NocoDB in sync with the configured timezone.
+    // We do this on every config update, not just when the timezone changes, so that re-saving
+    // the config retries a failed sync. This is cheap when nothing has changed.
+    match Store::from_env_name(&state, env_name).await {
+        Ok(store) => store
+            .sync_column_timezones(config.timezone.as_deref())
+            .await
+            .map_err(|err| {
+                Error::Internal(anyhow::anyhow!(
+                    "The config was saved, but updating the timezone of the date/time columns in NocoDB failed. Save the config again to retry: {err:#}"
+                ))
+            })?,
+        // The environment doesn't have a base yet. Its columns will be synced when it's created.
+        Err(Error::NoApiToken | Error::NoBaseId | Error::MissingEnvConfig) => {}
+        Err(err) => Err(err)?,
+    }
+
     Ok(NoContent)
+}
+
+// Whether this is a timezone the JS runtime understands, which is the same check NocoDB and the
+// client app effectively apply when they format dates. We go through `Reflect::construct` because
+// it catches the `RangeError` that `new Intl.DateTimeFormat` throws for an unknown timezone.
+fn is_valid_timezone(timezone: &str) -> bool {
+    let Ok(intl) = js_sys::Reflect::get(&js_sys::global(), &"Intl".into()) else {
+        return false;
+    };
+    let Ok(constructor) = js_sys::Reflect::get(&intl, &"DateTimeFormat".into()) else {
+        return false;
+    };
+
+    let options = js_sys::Object::new();
+    if js_sys::Reflect::set(&options, &"timeZone".into(), &timezone.into()).is_err() {
+        return false;
+    }
+
+    let args = js_sys::Array::of2(&wasm_bindgen::JsValue::UNDEFINED, &options);
+
+    js_sys::Reflect::construct(&constructor.into(), &args).is_ok()
 }
 
 #[axum::debug_handler]
