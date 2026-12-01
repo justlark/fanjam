@@ -149,7 +149,7 @@ impl RequestBuilder {
         };
 
         log::log(log::Message {
-            id: "http-request",
+            id: log::Id::HttpRequest,
             env: log::EnvRef::Global,
             msg: &format!("{} {}", self.method, url.as_ref()),
         });
@@ -197,7 +197,7 @@ impl RequestBuilder {
             let backoff = retry.starting_backoff * (2u32.pow(retry_no));
 
             log::warn(log::Message {
-                id: "http-request-retry",
+                id: log::Id::HttpRequestRetry,
                 env: log::EnvRef::Global,
                 msg: &format!(
                     "Request ({}) failed with {}. Waiting {}ms. Retrying... ({} retries remaining)",

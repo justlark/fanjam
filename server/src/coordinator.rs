@@ -1,5 +1,5 @@
-// The refresh coordinator: a Durable Object, one per environment, that owns every fetch of data
-// from NocoDB.
+// The refresh coordinator: a Durable Object, one per environment and endpoint, that owns every
+// fetch of data from NocoDB.
 //
 // The edge cache is scoped to a datacenter, and the bookkeeping in `store::REFRESH_STATE` is scoped
 // to a single isolate. Under heavy load, Cloudflare runs our worker in a great many isolates, and
@@ -11,6 +11,12 @@
 // and with a single backoff that covers everyone. It's also the only thing that writes the
 // persistent cache in KV. Isolates still populate their own datacenter's edge cache from what the
 // coordinator hands back.
+//
+// There's a separate coordinator for each endpoint, rather than one for the whole environment,
+// because a Durable Object runs one request at a time. Clients fetch every endpoint together, so
+// their edge cache entries all fall due together, and every isolate's refresh for every endpoint
+// lands in the same burst. Nothing here is shared between endpoints, so splitting them up costs
+// nothing.
 //
 // Everything here lives in memory. KV is still the persistent copy, so if Cloudflare evicts the
 // coordinator, the next request just fetches again.
@@ -114,10 +120,6 @@ struct FetchRequest {
     // Every refresh-ahead from every isolate comes through here, and this object handles one
     // request at a time. Sending the full body back on each of those calls, even though the data
     // rarely changes, is what makes this object the bottleneck under heavy load.
-    //
-    // Defaulted so that a request from an older deploy of the worker, which doesn't send it, still
-    // parses.
-    #[serde(default)]
     known_hash: Option<String>,
 }
 
@@ -142,6 +144,26 @@ pub enum Fetched<T> {
     },
 }
 
+// The name of the coordinator for an endpoint in an environment.
+fn object_name(env_name: &EnvName, endpoint: Endpoint) -> String {
+    format!("{}/{}", env_name, endpoint.as_str())
+}
+
+// Why a call to the coordinator failed.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    // We didn't get a response out of the coordinator at all. This is where the runtime rejects
+    // calls to a Durable Object that's overloaded.
+    #[error("Couldn't reach the refresh coordinator: {0:#}")]
+    Unreachable(anyhow::Error),
+
+    // Anything else: the coordinator answered with an error (say, because its fetch from NocoDB
+    // failed, or it's in backoff), or with something we couldn't use, or we couldn't build the
+    // request in the first place.
+    #[error("{0:#}")]
+    Failed(anyhow::Error),
+}
+
 // Get the latest data for an endpoint by way of the coordinator, which only goes to NocoDB if
 // what it has is older than `ttl` (or `force` is set). Fails if the coordinator's fetch failed or
 // it's in backoff after repeated failures.
@@ -156,32 +178,49 @@ pub async fn fetch<T: DeserializeOwned>(
     ttl: Duration,
     force: bool,
     known_hash: Option<&str>,
+) -> Result<Fetched<T>, FetchError> {
+    let (stub, request) = (|| -> anyhow::Result<_> {
+        let stub = namespace.get_by_name_with_location_hint(
+            &object_name(env_name, endpoint),
+            &config::refresh_coordinator_location(),
+        )?;
+
+        let body = serde_json::to_string(&FetchRequest {
+            env_name: env_name.clone(),
+            endpoint,
+            base_id: base_id.to_string(),
+            ttl_ms: ttl.as_millis() as i64,
+            force,
+            known_hash: known_hash.map(str::to_string),
+        })?;
+
+        // The URL is only for the benefit of the logs; the request body says what we want.
+        let request = Request::new_with_init(
+            &format!("https://coordinator/{}", endpoint.as_str()),
+            &RequestInit {
+                method: Method::Post,
+                body: Some(JsValue::from(body)),
+                ..Default::default()
+            },
+        )?;
+
+        Ok((stub, request))
+    })()
+    .map_err(FetchError::Failed)?;
+
+    let response = stub
+        .fetch_with_request(request)
+        .await
+        .map_err(|e| FetchError::Unreachable(e.into()))?;
+
+    read_fetch_response(response)
+        .await
+        .map_err(FetchError::Failed)
+}
+
+async fn read_fetch_response<T: DeserializeOwned>(
+    mut response: Response,
 ) -> anyhow::Result<Fetched<T>> {
-    let stub = namespace.get_by_name_with_location_hint(
-        &env_name.to_string(),
-        &config::refresh_coordinator_location(),
-    )?;
-
-    let body = serde_json::to_string(&FetchRequest {
-        env_name: env_name.clone(),
-        endpoint,
-        base_id: base_id.to_string(),
-        ttl_ms: ttl.as_millis() as i64,
-        force,
-        known_hash: known_hash.map(str::to_string),
-    })?;
-
-    // The URL is only for the benefit of the logs; the request body says what we want.
-    let request = Request::new_with_init(
-        &format!("https://coordinator/{}", endpoint.as_str()),
-        &RequestInit {
-            method: Method::Post,
-            body: Some(JsValue::from(body)),
-            ..Default::default()
-        },
-    )?;
-
-    let mut response = stub.fetch_with_request(request).await?;
     let status = response.status_code();
 
     if status != 200 && status != 304 {
@@ -272,7 +311,7 @@ async fn write_kv(
 
     if needs_write && let Err(e) = kv::put_cached_json(kv, &cache_key, &snapshot.json).await {
         log::warn(log::Message {
-            id: "coordinator-persistent-cache-write-failed",
+            id: log::Id::CoordinatorFetchSucceededPersistentCacheWriteFailed,
             env: env_name.into(),
             msg: &format!(
                 "Coordinator failed putting `{}` in the persistent cache: {}",
@@ -414,7 +453,7 @@ impl Inner {
 
         let result = async move {
             log::log(log::Message {
-                id: "coordinator-fetch-started",
+                id: log::Id::CoordinatorFetchStarted,
                 env: (&env_name).into(),
                 msg: &format!(
                     "Fetching `{}` from NocoDB (generation {}).",
@@ -425,55 +464,67 @@ impl Inner {
 
             let timeout = config::noco_fetch_timeout();
 
-            let json =
+            // If the fetch failed, why, as the specific log ID and message to log it with. We
+            // don't log it until we know the outcome: a failed fetch can still be superseded, and
+            // then it isn't counted as a failure.
+            let (json, failure) =
                 match with_timeout(timeout, fetch_from_noco(&kv, &env_name, &base_id, endpoint))
                     .await
                 {
-                    Ok(Ok(json)) => Some(json),
-                    Ok(Err(e)) => {
-                        log::warn(log::Message {
-                            id: "coordinator-fetch-failed",
-                            env: (&env_name).into(),
-                            msg: &format!(
-                                "Failed fetching `{}` from NocoDB: {}",
-                                endpoint.as_str(),
-                                e
-                            ),
-                        });
-
-                        None
-                    }
-                    Err(TimedOut) => {
-                        log::warn(log::Message {
-                            id: "coordinator-fetch-timeout",
-                            env: (&env_name).into(),
-                            msg: &format!(
+                    Ok(Ok(json)) => (Some(json), None),
+                    Ok(Err(e)) => (
+                        None,
+                        Some((
+                            log::Id::CoordinatorFetchFailedNoco,
+                            format!("Failed fetching `{}` from NocoDB: {}", endpoint.as_str(), e),
+                        )),
+                    ),
+                    Err(TimedOut) => (
+                        None,
+                        Some((
+                            log::Id::CoordinatorFetchFailedTimeout,
+                            format!(
                                 "Fetching `{}` from NocoDB timed out after {}ms.",
                                 endpoint.as_str(),
                                 timeout.as_millis(),
                             ),
-                        });
-
-                        None
-                    }
+                        )),
+                    ),
                 };
 
             let (result, outcome) = inner.record(endpoint, generation, started_at_ms, json);
 
             match outcome {
                 Outcome::Updated { changed } => {
+                    log::log(log::Message {
+                        id: log::Id::CoordinatorFetchSucceeded,
+                        env: (&env_name).into(),
+                        msg: &format!(
+                            "Fetched `{}` from NocoDB (generation {}, {}).",
+                            endpoint.as_str(),
+                            generation,
+                            if changed { "changed" } else { "unchanged" },
+                        ),
+                    });
+
                     if let Ok(snapshot) = &result {
                         write_kv(&kv, &env_name, endpoint, snapshot, changed).await;
                     }
                 }
                 Outcome::Superseded => {
+                    let failed = match &failure {
+                        Some((_, msg)) => format!(" It had failed anyway: {msg}"),
+                        None => String::new(),
+                    };
+
                     log::log(log::Message {
-                        id: "coordinator-fetch-superseded",
+                        id: log::Id::CoordinatorFetchSuperseded,
                         env: (&env_name).into(),
                         msg: &format!(
-                            "Dropping `{}` from generation {}; a newer fetch already finished.",
+                            "Dropping `{}` from generation {}; a newer fetch already finished.{}",
                             endpoint.as_str(),
-                            generation
+                            generation,
+                            failed,
                         ),
                     });
                 }
@@ -482,7 +533,7 @@ impl Inner {
                     delay,
                 } => {
                     log::warn(log::Message {
-                        id: "coordinator-fetch-failed",
+                        id: log::Id::CoordinatorFetchFailed,
                         env: (&env_name).into(),
                         msg: &format!(
                             "Fetching `{}` failed ({} consecutive). Backing off for {}ms.",
@@ -491,6 +542,16 @@ impl Inner {
                             delay.as_millis(),
                         ),
                     });
+
+                    // `record` only reports a failure for a fetch that failed, so this is always
+                    // set.
+                    if let Some((id, msg)) = &failure {
+                        log::warn(log::Message {
+                            id: *id,
+                            env: (&env_name).into(),
+                            msg,
+                        });
+                    }
                 }
             }
 
@@ -874,6 +935,22 @@ mod tests {
         assert!(caller_has_snapshot(&latest, Some(latest_hash.as_str())));
         assert!(!caller_has_snapshot(&latest, Some(older_hash.as_str())));
         assert!(!caller_has_snapshot(&latest, None));
+    }
+
+    #[test]
+    fn object_name_differs_by_endpoint_and_environment() {
+        let mycon = EnvName::from("mycon".to_string());
+        let othercon = EnvName::from("othercon".to_string());
+
+        assert_eq!(object_name(&mycon, Endpoint::Events), "mycon/events");
+        assert_ne!(
+            object_name(&mycon, Endpoint::Events),
+            object_name(&mycon, Endpoint::People),
+        );
+        assert_ne!(
+            object_name(&mycon, Endpoint::Events),
+            object_name(&othercon, Endpoint::Events),
+        );
     }
 
     #[test]

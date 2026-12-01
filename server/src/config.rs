@@ -96,7 +96,7 @@ fn init_vapid(env: &Env) -> Option<push::VapidKey> {
     push::VapidKey::from_base64url(&private_key, subject)
         .inspect_err(|e| {
             log::warn(log::Message {
-                id: "config-vapid-key-invalid",
+                id: log::Id::ConfigVapidKeyInvalid,
                 env: log::EnvRef::Global,
                 msg: &format!("VAPID key is invalid; push notifications are disabled: {e}"),
             })

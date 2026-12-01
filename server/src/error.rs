@@ -84,7 +84,7 @@ impl Error {
 impl From<Error> for ErrorResponse {
     fn from(error: Error) -> Self {
         log::error(log::Message {
-            id: "admin-error",
+            id: log::Id::RequestFailed,
             env: log::EnvRef::Global,
             msg: &error.to_string(),
         });

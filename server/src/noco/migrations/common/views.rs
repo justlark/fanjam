@@ -75,7 +75,7 @@ pub async fn create_views(
             .unwrap_or("Unknown");
 
         log::log(log::Message {
-            id: "noco-view-created",
+            id: log::Id::NocoViewCreated,
             env: env.clone(),
             msg: &format!(
                 "Created Noco view `{}` of type {:?} with ID `{}`",
@@ -104,7 +104,7 @@ pub async fn lock_views(
             .await?;
 
         log::log(log::Message {
-            id: "noco-view-locked",
+            id: log::Id::NocoViewLocked,
             env: env.clone(),
             msg: &format!("Locked Noco view with ID `{}`", view_id),
         });

@@ -41,7 +41,7 @@ use crate::{
     kv, log, neon,
     noco::{self, ApiToken, ExistingMigrationState, MigrationState},
     push, sql,
-    store::{CacheWrite, MigrationChange, Store, refresh_ahead},
+    store::{CacheWrite, MigrationChange, Store, claimed_refresh_freshness, refresh_ahead},
     url,
 };
 
@@ -252,7 +252,7 @@ async fn purge_env_cache(env_name: &EnvName) {
 
     if let Err(err) = result {
         log::warn(log::Message {
-            id: "edge-cache-purge-failed",
+            id: log::Id::EdgeCachePurgeFailed,
             env: env_name.into(),
             msg: &format!("Failed to purge the edge cache: {}", err),
         })
@@ -560,7 +560,7 @@ async fn post_base(
             // opposed to via this admin API), or if the environment was completely destroyed and
             // recreated.
             log::log(log::Message {
-                id: "noco-base-not-found",
+                id: log::Id::NocoBaseNotFound,
                 env: (&env_name).into(),
                 msg: "The NocoDB base was deleted externally. Updating the backend state to match.",
             });
@@ -1357,19 +1357,26 @@ where
         return Ok(Some(hit.response));
     }
 
-    let freshness = refresh_ahead(
-        state,
-        env_id.clone(),
-        cache_uri.clone(),
-        hit.source_hash,
-        refresh,
-    );
+    // If another isolate has already claimed the refresh, leave it to them. The hit still goes out
+    // re-marked, since the refresh is on its way and the client should check back for it.
+    let freshness = if hit.refresh_claimed {
+        claimed_refresh_freshness(cache_uri.clone())
+    } else {
+        refresh_ahead(
+            state,
+            env_id.clone(),
+            cache_uri.clone(),
+            hit.source_hash,
+            hit.ttl,
+            refresh,
+        )
+    };
 
     match with_freshness(hit.response, freshness).await {
         Ok(response) => Ok(Some(response)),
         Err(err) => {
             log::warn(log::Message {
-                id: "edge-cache-mark-freshness-failed",
+                id: log::Id::EdgeCacheMarkFreshnessFailed,
                 env: env_id.into(),
                 msg: &format!(
                     "Failed re-marking edge cache hit for `{}`. Falling back to the persistent cache: {}",
@@ -1618,7 +1625,7 @@ async fn post_announcement_created(
 
     if let Err(err) = refresh_result {
         log::warn(log::Message {
-            id: "announcement-cache-refresh-failed",
+            id: log::Id::AnnouncementCacheRefreshFailed,
             env: (&env_name).into(),
             msg: &format!(
                 "Failed refreshing announcements cache. Sending notifications anyway: {}",

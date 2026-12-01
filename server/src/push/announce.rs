@@ -102,11 +102,12 @@ async fn deliver(
         Ok(None) => return,
         Ok(Some(subscription)) => subscription,
         Err(e) => {
-            log::warn(log::Message {
-                id: "push-subscription-read-failed",
-                env: env_name.into(),
-                msg: &format!("Failed reading subscription {id}: {e}"),
-            });
+            delivery_failed(
+                env_name,
+                id,
+                log::Id::PushSubscriptionDeliveryFailedReadSubscription,
+                &format!("Failed reading subscription {id}: {e}"),
+            );
 
             return;
         }
@@ -117,33 +118,51 @@ async fn deliver(
         Ok(DeliveryOutcome::SubscriptionGone) => {
             if let Err(e) = kv::delete_subscription(kv, env_name, id).await {
                 log::warn(log::Message {
-                    id: "push-subscription-delete-failed",
+                    id: log::Id::PushSubscriptionDeleteFailed,
                     env: env_name.into(),
                     msg: &format!("Failed evicting dead subscription {id}: {e}"),
                 });
             }
         }
         Ok(DeliveryOutcome::OtherStatus(code)) => {
-            log::warn(log::Message {
-                id: "push-subscription-delivery-failed",
-                env: env_name.into(),
-                msg: &format!(
+            delivery_failed(
+                env_name,
+                id,
+                log::Id::PushSubscriptionDeliveryFailedStatus,
+                &format!(
                     "Push service returned {code} for subscription {id} at endpoint {}",
                     subscription.endpoint
                 ),
-            });
+            );
         }
         Err(e) => {
-            log::warn(log::Message {
-                id: "push-subscription-delivery-failed",
-                env: env_name.into(),
-                msg: &format!(
+            delivery_failed(
+                env_name,
+                id,
+                log::Id::PushSubscriptionDeliveryFailedSend,
+                &format!(
                     "Push send failed for subscription {id} at endpoint {}: {e}",
                     subscription.endpoint
                 ),
-            });
+            );
         }
     }
+}
+
+// Log a failed delivery: the generic `push-subscription-delivery-failed`, then `cause`, one of its
+// specific IDs, with the details.
+fn delivery_failed(env_name: &EnvName, id: &SubscriptionId, cause: log::Id, msg: &str) {
+    log::warn(log::Message {
+        id: log::Id::PushSubscriptionDeliveryFailed,
+        env: env_name.into(),
+        msg: &format!("Failed delivering a push notification to subscription {id}."),
+    });
+
+    log::warn(log::Message {
+        id: cause,
+        env: env_name.into(),
+        msg,
+    });
 }
 
 #[cfg(test)]

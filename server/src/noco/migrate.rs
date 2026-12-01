@@ -117,7 +117,7 @@ impl<'a> Migrator<'a> {
                         Ok(migrations::Outcome::AlreadyUpToDate) => return Ok(true),
                         Err(error) => {
                             log::error(log::Message {
-                                id: "noco-migration-failed",
+                                id: log::Id::RequestFailedNocoMigration,
                                 env: env_name.into(),
                                 msg: &format!(
                                     "Migration {} failed. Rolling back: {error}",

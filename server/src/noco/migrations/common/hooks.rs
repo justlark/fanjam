@@ -42,7 +42,7 @@ pub async fn delete_hook(
         .await?;
 
     log::log(log::Message {
-        id: "noco-hook-deleted",
+        id: log::Id::NocoHookDeleted,
         env,
         msg: &format!("Deleted Noco hook with ID `{}`", hook_id),
     });
@@ -103,7 +103,7 @@ pub async fn create_url_hook(
         .await?;
 
     log::log(log::Message {
-        id: "noco-hook-created",
+        id: log::Id::NocoHookCreated,
         env,
         msg: &format!("Created Noco hook `{}` on table `{}`", title, table_id),
     });

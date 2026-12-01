@@ -59,7 +59,7 @@ async fn queue(batch: MessageBatch<push::PushJob>, env: Env, _ctx: Context) -> R
         // Nothing we can do without a signing key, and retrying won't conjure one. Drop the batch
         // rather than looping it through to the dead-letter queue.
         log::error(log::Message {
-            id: "push-queue-no-vapid-key",
+            id: log::Id::PushQueueNoVapidKey,
             env: log::EnvRef::Global,
             msg: "Dropping push jobs: no VAPID key is configured.",
         });

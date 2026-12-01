@@ -121,7 +121,7 @@ pub async fn create_columns(
         (request.column_ref)(column_id.clone());
 
         log::log(log::Message {
-            id: "noco-column-created",
+            id: log::Id::NocoColumnCreated,
             env: env.clone(),
             msg: &format!(
                 "Created Noco column `{}` with ID `{}` on table `{}`",
@@ -155,7 +155,7 @@ pub async fn edit_columns(
             .await?;
 
         log::log(log::Message {
-            id: "noco-column-edited",
+            id: log::Id::NocoColumnEdited,
             env: env.clone(),
             msg: &format!("Edited Noco column with ID `{}`", request.column_id),
         });
@@ -176,7 +176,7 @@ pub async fn delete_columns(
             .await?;
 
         log::log(log::Message {
-            id: "noco-column-deleted",
+            id: log::Id::NocoColumnDeleted,
             env: env.clone(),
             msg: &format!("Deleted Noco column with ID `{}`", column_id),
         });

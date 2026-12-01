@@ -26,7 +26,7 @@ async fn create_empty_base(
         .id;
 
     log::log(log::Message {
-        id: "noco-base-created",
+        id: log::Id::NocoBaseCreated,
         env,
         msg: &format!("Created Noco base `{}` with ID `{}`", title, base_id),
     });
@@ -50,7 +50,7 @@ async fn add_user(
         .await?;
 
     log::log(log::Message {
-        id: "noco-base-user-added",
+        id: log::Id::NocoBaseUserAdded,
         env,
         msg: &format!(
             "Added user `{}` to Noco base `{}`",
@@ -85,7 +85,7 @@ pub async fn delete_base(
         .await?;
 
     log::log(log::Message {
-        id: "noco-base-deleted",
+        id: log::Id::NocoBaseDeleted,
         env,
         msg: &format!("Deleted Noco base with ID `{}`", base_id),
     });

@@ -129,7 +129,7 @@ pub async fn create_tables(
             .unwrap_or("Unknown");
 
         log::log(log::Message {
-            id: "noco-table-created",
+            id: log::Id::NocoTableCreated,
             env: env.clone(),
             msg: &format!("Created Noco table `{}` with ID `{}`", table_name, table_id),
         });
@@ -152,7 +152,7 @@ pub async fn delete_tables(
             .await?;
 
         log::log(log::Message {
-            id: "noco-table-deleted",
+            id: log::Id::NocoTableDeleted,
             env: env.clone(),
             msg: &format!("Deleted Noco table with ID `{}`", table_id),
         });

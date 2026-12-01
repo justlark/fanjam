@@ -17,7 +17,9 @@ use worker::kv::KvStore;
 use worker::{Cache, Context, Delay, ObjectNamespace};
 
 use crate::api::{DataResponseEnvelope, Freshness, PostBackupKind};
-use crate::cache::{EtagJson, put_data_cdn_cache, restamp_data_cdn_cache};
+use crate::cache::{
+    EtagJson, claim_data_cdn_cache_refresh, put_data_cdn_cache, restamp_data_cdn_cache,
+};
 use crate::coordinator::{self, Endpoint, Fetched};
 use crate::env::{Config, EnvId, EnvName};
 use crate::error::Error;
@@ -148,15 +150,8 @@ fn try_begin_refresh(key: RefreshStateKey) -> (RefreshAction, Freshness) {
     let mut state = refresh_state().lock().unwrap();
     let entry = state.entry(key).or_default();
 
-    // Freshness comes off the failure count, *not* off the action below. Any recorded failure
-    // means upstream is unhealthy, and telling the client to check back would only add to the load
-    // keeping it down — regardless of whether we happen to have a probe in flight at this instant.
-    // Before the first failure we have no evidence of trouble, so `Stale` is the honest answer.
-    let freshness = if entry.consecutive_failures > 0 {
-        Freshness::Backoff
-    } else {
-        Freshness::Stale
-    };
+    // Freshness comes off the failure count, *not* off the action below. See `freshness`.
+    let freshness = freshness(entry);
 
     if entry.in_flight {
         return (RefreshAction::AlreadyInFlight, freshness);
@@ -173,6 +168,55 @@ fn try_begin_refresh(key: RefreshStateKey) -> (RefreshAction, Freshness) {
     (RefreshAction::Spawn, freshness)
 }
 
+// How current the data we're serving is, given that it's due for a refresh.
+//
+// Any recorded failure means upstream is unhealthy, and telling the client to check back would
+// only add to the load keeping it down — regardless of whether we happen to have a probe in flight
+// at this instant. Before the first failure we have no evidence of trouble, so `Stale` is the
+// honest answer.
+fn freshness(entry: &RefreshState) -> Freshness {
+    if entry.consecutive_failures > 0 {
+        Freshness::Backoff
+    } else {
+        Freshness::Stale
+    }
+}
+
+// Classify an edge cache hit that's due for a refresh, when another isolate has already claimed it
+// (see `cache::claim_data_cdn_cache_refresh`), so there's nothing for us to start. Classified the
+// same way as if we'd started it ourselves.
+pub fn claimed_refresh_freshness(uri: Uri) -> Freshness {
+    let state = refresh_state().lock().unwrap();
+
+    state
+        .get(&RefreshStateKey::new(uri))
+        .map_or(Freshness::Stale, freshness)
+}
+
+// Clear the in-flight flag for a refresh that didn't go ahead after all, because someone else had
+// it covered. That's neither a success nor a failure, so the cooldown stays as it was. Whatever
+// decided to skip it has already logged why, under `refresh-skipped/`.
+fn abandon_refresh(key: &RefreshStateKey, env: log::EnvRef<'_>) {
+    log::log(log::Message {
+        id: log::Id::RefreshSkipped,
+        env,
+        msg: &format!("Refresh for `{}` skipped.", key),
+    });
+
+    let mut state = refresh_state().lock().unwrap();
+
+    let Some(entry) = state.get_mut(key) else {
+        return;
+    };
+
+    entry.in_flight = false;
+
+    // As on success, a key with no failures on record needs no state.
+    if entry.consecutive_failures == 0 {
+        state.remove(key);
+    }
+}
+
 // How much of the cooldown for `key` is left, if it's currently in one. Used on the blocking path,
 // where there's no cached value to fall back on: if upstream is in cooldown, there's no point
 // making the caller wait on a request we expect to fail.
@@ -187,6 +231,9 @@ fn backoff_remaining_ms(key: &RefreshStateKey) -> Option<i64> {
 // Record the outcome of an upstream fetch, clearing the in-flight flag and either resetting or
 // extending the cooldown. Used by both the background refresh and the blocking cold-cache path;
 // the latter never sets the in-flight flag, but clearing it again is harmless.
+//
+// This logs `refresh-succeeded` or `refresh-failed`, once per refresh. A failed refresh has already
+// logged its cause under `refresh-failed/` by the time it gets here.
 fn finish_refresh(succeeded: bool, key: &RefreshStateKey, env: log::EnvRef<'_>) {
     let mut state = refresh_state().lock().unwrap();
     let entry = state.entry(key.clone()).or_default();
@@ -199,9 +246,15 @@ fn finish_refresh(succeeded: bool, key: &RefreshStateKey, env: log::EnvRef<'_>) 
         // A healthy key needs no state, and dropping it bounds the size of the map.
         state.remove(key);
 
+        log::log(log::Message {
+            id: log::Id::RefreshSucceeded,
+            env: env.clone(),
+            msg: &format!("Refresh for `{}` succeeded.", key),
+        });
+
         if recovered_from > 0 {
             log::log(log::Message {
-                id: "refresh-recovered",
+                id: log::Id::RefreshSucceededRecovered,
                 env,
                 msg: &format!(
                     "Refresh for `{}` recovered after {} consecutive failures.",
@@ -219,7 +272,7 @@ fn finish_refresh(succeeded: bool, key: &RefreshStateKey, env: log::EnvRef<'_>) 
     entry.next_attempt_at_ms = now_ms() + delay.as_millis() as i64;
 
     log::warn(log::Message {
-        id: "refresh-failed",
+        id: log::Id::RefreshFailed,
         env,
         msg: &format!(
             "Refresh for `{}` failed ({} consecutive). Backing off for {}ms.",
@@ -250,22 +303,42 @@ where
     }
 }
 
+// How a background refresh turned out.
+enum RefreshOutcome<T> {
+    // We have the latest data, along with a future that writes it to the caches.
+    Fetched(T, CacheWrite),
+
+    // The refresh failed, and has already logged why.
+    Failed,
+
+    // The refresh didn't go ahead, because another isolate had it covered.
+    Skipped,
+}
+
+impl<T> From<Option<(T, CacheWrite)>> for RefreshOutcome<T> {
+    fn from(value: Option<(T, CacheWrite)>) -> Self {
+        match value {
+            Some((value, write_cache)) => Self::Fetched(value, write_cache),
+            None => Self::Failed,
+        }
+    }
+}
+
 async fn with_refresh_timeout<F, T>(
     request: F,
     key: &RefreshStateKey,
     env: log::EnvRef<'_>,
-) -> Option<T>
+) -> RefreshOutcome<T>
 where
-    F: Future<Output = Option<T>>,
+    F: Future<Output = RefreshOutcome<T>>,
 {
     let timeout = refresh_timeout();
 
     match with_timeout(timeout, request).await {
-        // The refresh finished in time. If it failed, it has already logged why.
-        Ok(value) => value,
+        Ok(outcome) => outcome,
         Err(TimedOut) => {
             log::warn(log::Message {
-                id: "refresh-timeout",
+                id: log::Id::RefreshFailedTimeout,
                 env,
                 msg: &format!(
                     "Refresh for `{}` timed out after {}ms.",
@@ -274,7 +347,7 @@ where
                 ),
             });
 
-            None
+            RefreshOutcome::Failed
         }
     }
 }
@@ -288,27 +361,93 @@ pub type CacheWrite = LocalBoxFuture<'static, ()>;
 // The in-flight flag stays set until the caches have been written, not just until NocoDB answers.
 // Clearing it any sooner would let a request arriving in between, which still sees the old edge
 // cache entry, spawn a second refresh.
-fn spawn_refresh<T, R>(ctx: &Context, refresh: R, key: RefreshStateKey, env: log::Env)
-where
+//
+// The refresh starts after `delay` (see `refresh_ahead`). The timeout only starts counting after
+// it, so that a long wait doesn't eat into the time the refresh itself gets.
+fn spawn_refresh<T, R>(
+    ctx: &Context,
+    refresh: R,
+    key: RefreshStateKey,
+    env: log::Env,
+    delay: Duration,
+) where
     T: 'static,
-    R: Future<Output = Option<(T, CacheWrite)>> + 'static,
+    R: Future<Output = RefreshOutcome<T>> + 'static,
 {
     ctx.wait_until(async move {
-        let latest = with_refresh_timeout(refresh, &key, (&env).into()).await;
-        let succeeded = latest.is_some();
-
-        if let Some((_, write_cache)) = latest {
-            write_cache.await;
+        if !delay.is_zero() {
+            Delay::from(delay).await;
         }
 
-        finish_refresh(succeeded, &key, (&env).into());
+        match with_refresh_timeout(refresh, &key, (&env).into()).await {
+            RefreshOutcome::Fetched(_, write_cache) => {
+                write_cache.await;
+                finish_refresh(true, &key, (&env).into());
+            }
+            RefreshOutcome::Failed => finish_refresh(false, &key, (&env).into()),
+            RefreshOutcome::Skipped => abandon_refresh(&key, (&env).into()),
+        }
     });
+}
+
+// How long a refresh-ahead waits before claiming the refresh (see `refresh_ahead`), at most: this
+// fraction of the environment's cache TTL, within the bounds below. A refresh from the persistent
+// cache, on an edge cache miss, waits the same way (see `get_data!`).
+//
+// Hits on an entry that's just fallen due tend to arrive together, especially when clients are all
+// reacting to the same thing, like a push notification. If they all checked for a claim at once,
+// none of them would find one, and they'd all call the refresh coordinator. Waiting a random moment
+// first spreads those checks out, so that once the first claim lands, the rest find it.
+//
+// A claim takes about 400ms to show up for other isolates, and every isolate whose wait runs out
+// before then calls the coordinator too. In load testing with 10k users, a fixed 500ms wait meant
+// around 250 isolates per entry per refresh, and 150 coordinator calls in a burst of a few hundred
+// milliseconds. Ten times the users would put that past what one Durable Object can take.
+//
+// Two things keep those calls down. First, the window scales with the TTL, so it can be much
+// longer than 500ms; with a uniform wait, that alone cut the calls in proportion. Second, the
+// wait isn't uniform: it's the window times the square root of a uniform random number, which
+// makes short waits rare. The first wait to run out is still short when hundreds of isolates are
+// waiting, but few others run out within the next 400ms, before its claim shows up. Simulated
+// against the load tests, that cuts the calls a further four to seven times, and they grow far
+// more slowly than the number of isolates does.
+//
+// Under load, this costs little in freshness: with hundreds of isolates waiting, the shortest
+// wait is a few hundred milliseconds at most, and that's the one that starts the refresh. With
+// light traffic, a single isolate's wait averages two thirds of the window. Clients that got a
+// stale response check back up to three times, over roughly 5–10 seconds (see `useRemoteData.ts`
+// in the client), which covers the longest wait. And scaling the window with the TTL keeps that
+// wait small next to how stale the data was allowed to get anyway.
+//
+// The longest wait, plus `refresh_timeout`, has to fit within both `cache::REFRESH_AHEAD_GRACE`
+// (or the entry expires first) and the 30 seconds `Context::wait_until` allows after a response.
+const REFRESH_AHEAD_DELAY_TTL_FRACTION: f64 = 1.0 / 6.0;
+const REFRESH_AHEAD_MIN_MAX_DELAY: Duration = Duration::from_millis(500);
+const REFRESH_AHEAD_MAX_MAX_DELAY: Duration = Duration::from_secs(5);
+
+// The longest a refresh-ahead waits, for an entry with the given TTL. Entries written by older
+// deploys don't record their TTL, and get the shortest window.
+fn refresh_ahead_max_delay(ttl: Option<Duration>) -> Duration {
+    ttl.map_or(REFRESH_AHEAD_MIN_MAX_DELAY, |ttl| {
+        ttl.mul_f64(REFRESH_AHEAD_DELAY_TTL_FRACTION)
+            .clamp(REFRESH_AHEAD_MIN_MAX_DELAY, REFRESH_AHEAD_MAX_MAX_DELAY)
+    })
+}
+
+fn refresh_ahead_delay(ttl: Option<Duration>) -> Duration {
+    refresh_ahead_max_delay(ttl).mul_f64(rand::thread_rng().gen_range(0.0..1.0_f64).sqrt())
 }
 
 // Called on an edge cache hit that's due for a refresh (see `cache::put_data_cdn_cache`). This
 // starts a background refresh to replace it, subject to the same in-flight guard and backoff as a
 // refresh from the persistent cache, and returns the freshness to mark the hit with, classified
 // the same way too.
+//
+// Before going to the coordinator, the refresh waits a random moment, sized from the entry's TTL
+// (`ttl`, see `REFRESH_AHEAD_DELAY_TTL_FRACTION`), then claims the entry, so that other isolates in
+// this datacenter leave it be, and gives up if another isolate got there first. See
+// `cache::claim_data_cdn_cache_refresh`. The in-flight guard holds while it waits, so other hits
+// on this isolate don't start refreshes of their own.
 //
 // `refresh` is handed the `Store` for the environment, which we only build once we know a refresh
 // is going ahead. Building it costs several KV reads, and most hits on a due entry arrive while a
@@ -320,6 +459,7 @@ pub fn refresh_ahead<T, F, R>(
     env_id: EnvId,
     uri: Uri,
     known_hash: Option<String>,
+    ttl: Option<Duration>,
     refresh: F,
 ) -> Freshness
 where
@@ -340,21 +480,42 @@ where
     let env_id_for_refresh = env_id.clone();
 
     let refresh = async move {
-        match Store::from_env_id(&state_for_refresh, &env_id_for_refresh).await {
-            Ok(store) => refresh(&store, uri, known_hash).await,
+        let setup = async {
+            // We need the environment name for the claim, which is one KV read. The rest of
+            // building the store can wait until we know we're going ahead.
+            let env_name = Store::env_name_from_id(&state_for_refresh, &env_id_for_refresh).await?;
+
+            if !claim_data_cdn_cache_refresh(&Cache::default(), &env_name, uri.clone()).await {
+                return Ok(None);
+            }
+
+            Store::from_env_name(&state_for_refresh, env_name)
+                .await
+                .map(Some)
+        };
+
+        match setup.await {
+            Ok(Some(store)) => refresh(&store, uri, known_hash).await.into(),
+            Ok(None) => RefreshOutcome::Skipped,
             Err(e) => {
                 log::warn(log::Message {
-                    id: "refresh-setup-failed",
+                    id: log::Id::RefreshFailedSetup,
                     env: (&env_id_for_refresh).into(),
                     msg: &format!("Failed setting up refresh for `{}`: {}", uri, e),
                 });
 
-                None
+                RefreshOutcome::Failed
             }
         }
     };
 
-    spawn_refresh(&state.ctx, refresh, key, env_id.into());
+    spawn_refresh(
+        &state.ctx,
+        refresh,
+        key,
+        env_id.into(),
+        refresh_ahead_delay(ttl),
+    );
 
     freshness
 }
@@ -406,7 +567,9 @@ pub struct MigrationChange {
 // second cache stored in KV that never expires. We'll call this the "persistent cache". Requests
 // that miss the edge cache will hit the persistent cache instead, which will then kick off a
 // background task (that does not block the request from returning) to update both caches with
-// fresh data from NocoDB.
+// fresh data from NocoDB. Like a refresh-ahead, it waits a random moment and claims the refresh
+// first, so that one isolate refreshes the entry for the whole datacenter (see
+// `cache::claim_data_cdn_cache_refresh`).
 //
 // Both kinds of background refresh share a locking mechanism to ensure that only one request at a
 // time can trigger them, otherwise we would have the same cache stampede problem. See
@@ -491,7 +654,7 @@ macro_rules! get_data {
                                 // The coordinator only answers this way when we sent a hash.
                                 let Some(source_hash) = known_hash else {
                                     log::warn(log::Message {
-                                        id: "refresh-coordinator-unexpected-not-modified",
+                                        id: log::Id::RefreshFailedUnexpectedNotModified,
                                         env: (&env_name).into(),
                                         msg: &format!(
                                             "The refresh coordinator said `{}` was unchanged, but we didn't send a hash.",
@@ -517,8 +680,17 @@ macro_rules! get_data {
                                 return Some((None, restamp.boxed_local()));
                             }
                             Err(e) => {
+                                let id = match e {
+                                    coordinator::FetchError::Unreachable(_) => {
+                                        log::Id::RefreshFailedCoordinatorUnreachable
+                                    }
+                                    coordinator::FetchError::Failed(_) => {
+                                        log::Id::RefreshFailedCoordinatorError
+                                    }
+                                };
+
                                 log::warn(log::Message {
-                                    id: "refresh-coordinator-failed",
+                                    id,
                                     env: (&env_name).into(),
                                     msg: &format!(
                                         "Failed getting `{}` from the refresh coordinator: {}",
@@ -537,7 +709,7 @@ macro_rules! get_data {
                             Ok(table_ids) => table_ids,
                             Err(e) => {
                                 log::warn(log::Message {
-                                    id: "refresh-get-table-ids-failed",
+                                    id: log::Id::RefreshFailedGetTableIds,
                                     env: (&env_name).into(),
                                     msg: &format!(
                                         "Failed getting table IDs from NocoDB: {}",
@@ -556,7 +728,7 @@ macro_rules! get_data {
                             }
                             Err(e) => {
                                 log::warn(log::Message {
-                                    id: "refresh-get-api-failed",
+                                    id: log::Id::RefreshFailedGetApi,
                                     env: (&env_name).into(),
                                     msg: &format!(
                                         "Failed getting `{}` from NocoDB: {}",
@@ -575,7 +747,7 @@ macro_rules! get_data {
 
                 let write_cache = async move {
                     log::log(log::Message {
-                        id: "refresh-edge-cache-write",
+                        id: log::Id::RefreshSucceededEdgeCacheWrite,
                         env: (&env_name).into(),
                         msg: &format!(
                             "Writing latest `{}` to the edge cache.",
@@ -587,7 +759,7 @@ macro_rules! get_data {
                         && let Err(e) = $put_cached_fn(&kv, &env_name, &value).await
                     {
                         log::warn(log::Message {
-                            id: "refresh-persistent-cache-write-failed",
+                            id: log::Id::RefreshSucceededPersistentCacheWriteFailed,
                             env: (&env_name).into(),
                             msg: &format!(
                                 "Failed putting `{}` in the persistent cache: {}",
@@ -640,7 +812,7 @@ macro_rules! get_data {
             let cached_value = match $get_cached_fn(&self.kv, &self.env_name).await {
                 Ok(Some(value)) => {
                     log::log(log::Message {
-                        id: "persistent-cache-hit",
+                        id: log::Id::PersistentCacheHit,
                         env: (&self.env_name).into(),
                         msg: &format!("Returning stale `{}` from the persistent cache.", $cache_key),
                     });
@@ -652,7 +824,7 @@ macro_rules! get_data {
                 }
                 Err(_) => {
                     log::warn(log::Message {
-                        id: "persistent-cache-read-failed",
+                        id: log::Id::PersistentCacheReadFailed,
                         env: (&self.env_name).into(),
                         msg: &format!("Failed getting `{}` from the persistent cache.", $cache_key),
                     });
@@ -669,13 +841,41 @@ macro_rules! get_data {
 
                     match action {
                         RefreshAction::Spawn => {
+                            // Wait and claim the refresh first, the same as a refresh-ahead does,
+                            // since every isolate in the datacenter is missing the entry too. See
+                            // `cache::claim_data_cdn_cache_refresh`.
+                            let env_name = self.env_name.clone();
+                            let claim_uri = uri.clone();
+
                             // There's no edge cache entry to re-stamp here, so we need the data.
                             let refresh = self.$refresh_fn_name(uri, to_body.clone(), None);
-                            spawn_refresh(&self.ctx, refresh, refresh_key, self.env_name.clone().into());
+
+                            let refresh = async move {
+                                let claimed = claim_data_cdn_cache_refresh(
+                                    &Cache::default(),
+                                    &env_name,
+                                    claim_uri,
+                                )
+                                .await;
+
+                                if !claimed {
+                                    return RefreshOutcome::Skipped;
+                                }
+
+                                RefreshOutcome::from(refresh.await)
+                            };
+
+                            spawn_refresh(
+                                &self.ctx,
+                                refresh,
+                                refresh_key,
+                                self.env_name.clone().into(),
+                                refresh_ahead_delay(Some(self.cache_ttl())),
+                            );
                         }
                         RefreshAction::AlreadyInFlight => {
                             log::log(log::Message {
-                                id: "refresh-already-in-flight",
+                                id: log::Id::RefreshAlreadyInFlight,
                                 env: (&self.env_name).into(),
                                 msg: &format!(
                                     "Skipping background refresh for `{}` (already in flight).",
@@ -685,7 +885,7 @@ macro_rules! get_data {
                         }
                         RefreshAction::InBackoff { remaining_ms } => {
                             log::log(log::Message {
-                                id: "refresh-in-backoff",
+                                id: log::Id::RefreshInBackoff,
                                 env: (&self.env_name).into(),
                                 msg: &format!(
                                     "Skipping background refresh for `{}` ({}ms of backoff remaining).",
@@ -710,7 +910,7 @@ macro_rules! get_data {
                     // keeping NocoDB down; the response is a 503 either way.
                     if let Some(remaining_ms) = backoff_remaining_ms(&refresh_key) {
                         log::warn(log::Message {
-                            id: "refresh-blocked-by-backoff",
+                            id: log::Id::RequestFailedRefreshBlockedByBackoff,
                             env: (&self.env_name).into(),
                             msg: &format!(
                                 "Not fetching `{}` from NocoDB: the persistent cache is empty and upstream is in backoff for another {}ms.",
@@ -790,7 +990,7 @@ impl Store {
                 if let Err(e) = kv::put_base_id(&kv, &env_name, &base_id).await {
                     // This need not be a fatal error.
                     log::warn(log::Message {
-                        id: "persistent-cache-write-base-id-failed",
+                        id: log::Id::PersistentCacheWriteBaseIdFailed,
                         env: (&env_name).into(),
                         msg: &format!("Failed to put base ID in the persistent cache: {}", e,),
                     });
@@ -827,12 +1027,16 @@ impl Store {
     }
 
     pub async fn from_env_id(state: &AppState, env_id: &EnvId) -> Result<Self, Error> {
-        let env_name = kv::get_id_env(&state.kv, env_id)
-            .await
-            .map_err(Error::Internal)?
-            .ok_or(Error::NoEnvId)?;
+        let env_name = Self::env_name_from_id(state, env_id).await?;
 
         Self::from_env_name(state, env_name).await
+    }
+
+    async fn env_name_from_id(state: &AppState, env_id: &EnvId) -> Result<EnvName, Error> {
+        kv::get_id_env(&state.kv, env_id)
+            .await
+            .map_err(Error::Internal)?
+            .ok_or(Error::NoEnvId)
     }
 
     pub fn env_name(&self) -> &EnvName {
@@ -857,7 +1061,7 @@ impl Store {
                 Ok(table_ids) => table_ids,
                 Err(e) => {
                     log::log(log::Message {
-                        id: "persistent-cache-read-table-ids-failed",
+                        id: log::Id::PersistentCacheReadTableIdsFailed,
                         env: (env_name).into(),
                         msg: &format!("Failed to get table IDs from the persistent cache: {}", e,),
                     });
@@ -1004,7 +1208,7 @@ impl Store {
                 None,
             )
             .await
-            .map_err(Error::Internal)?;
+            .map_err(|e| Error::Internal(e.into()))?;
         } else {
             let table_ids =
                 Self::get_table_ids(&self.kv, &self.env_name, &self.noco_client, &self.base_id)
@@ -1079,7 +1283,7 @@ impl Store {
             && let Err(e) = kv::delete_tables(&self.kv, &self.env_name).await
         {
             log::warn(log::Message {
-                id: "persistent-cache-clear-table-ids-failed",
+                id: log::Id::PersistentCacheClearTableIdsFailed,
                 env: (&self.env_name).into(),
                 msg: &format!(
                     "Failed to clear table IDs from the persistent cache after migration from {} to {}: {}",
@@ -1151,7 +1355,7 @@ impl Store {
                 match result {
                     Err(e) => {
                         log::error(log::Message {
-                            id: "delete-base-failed",
+                            id: log::Id::RequestFailedDeleteBase,
                             env: (&self.env_name).into(),
                             msg: &format!(
                                 "Failed deleting base `{}`, rolling back: {:?}",
@@ -1167,5 +1371,48 @@ impl Store {
             .map_err(Error::Internal)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_ahead_window_is_a_fraction_of_the_ttl() {
+        assert_eq!(
+            refresh_ahead_max_delay(Some(Duration::from_secs(12))),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn refresh_ahead_window_has_a_floor() {
+        assert_eq!(
+            refresh_ahead_max_delay(Some(Duration::from_secs(1))),
+            REFRESH_AHEAD_MIN_MAX_DELAY
+        );
+    }
+
+    #[test]
+    fn refresh_ahead_window_has_a_ceiling() {
+        assert_eq!(
+            refresh_ahead_max_delay(Some(Duration::from_secs(600))),
+            REFRESH_AHEAD_MAX_MAX_DELAY
+        );
+    }
+
+    #[test]
+    fn refresh_ahead_window_defaults_to_the_floor() {
+        assert_eq!(refresh_ahead_max_delay(None), REFRESH_AHEAD_MIN_MAX_DELAY);
+    }
+
+    #[test]
+    fn refresh_ahead_delay_stays_within_the_window() {
+        let ttl = Some(Duration::from_secs(30));
+
+        for _ in 0..1_000 {
+            assert!(refresh_ahead_delay(ttl) <= refresh_ahead_max_delay(ttl));
+        }
     }
 }
