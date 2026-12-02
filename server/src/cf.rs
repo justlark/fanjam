@@ -1,6 +1,7 @@
 use std::fmt::{self, Display};
 
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use worker::Url;
 
@@ -49,6 +50,26 @@ impl Display for ZoneId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountId(String);
+
+impl From<String> for AccountId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalyticsQueryResponse<T> {
+    data: Vec<T>,
 }
 
 pub struct Client {
@@ -102,5 +123,26 @@ impl Client {
         .await?;
 
         Ok(())
+    }
+
+    // Run a query against Workers Analytics Engine and return its rows.
+    pub async fn query_analytics<T>(
+        &self,
+        account_id: &AccountId,
+        sql: &str,
+    ) -> anyhow::Result<Vec<T>>
+    where
+        T: DeserializeOwned,
+    {
+        let response: AnalyticsQueryResponse<T> = self
+            .build_request(
+                worker::Method::Post,
+                &format!("/accounts/{account_id}/analytics_engine/sql"),
+            )?
+            .with_bytes(sql.as_bytes(), "text/plain")
+            .fetch()
+            .await?;
+
+        Ok(response.data)
     }
 }

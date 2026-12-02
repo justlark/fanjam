@@ -26,6 +26,8 @@ NOCO_FETCH_TIMEOUT_SECONDS = "15"
 R2_ASSET_CACHE_TTL_SECONDS = "300"
 VAPID_PUBLIC_KEY = "BKKC3PSkXbB9mapDXLk0-UgCl8URIAwkLmpxj-W-nkDuRi4RjOgOa56C4USa8UBGyLef3npZH-el-SJWLJBAxR4"
 VAPID_SUBJECT = "mailto:hello@fanjam.live"
+CLOUDFLARE_ACCOUNT_ID = "151bc8670b862fa7d694cf7246a2c0dc"
+STAR_ANALYTICS_DATASET = "sparklefish_stars_test"
 
 [env.test.route]
 pattern = "api-test.fanjam.live"
@@ -50,6 +52,10 @@ new_sqlite_classes = ["RefreshCoordinator"]
 [[env.test.r2_buckets]]
 binding = "ASSETS_BUCKET"
 bucket_name = "sparklefish-assets-test"
+
+[[env.test.analytics_engine_datasets]]
+binding = "STAR_ANALYTICS"
+dataset = "sparklefish_stars_test"
 
 [[env.test.queues.producers]]
 binding = "PUSH_QUEUE"
@@ -86,6 +92,10 @@ R2_ASSET_CACHE_TTL_SECONDS = "300"
 # VAPID identity for push notifications via the Web Push API.
 VAPID_PUBLIC_KEY = "BKKC3PSkXbB9mapDXLk0-UgCl8URIAwkLmpxj-W-nkDuRi4RjOgOa56C4USa8UBGyLef3npZH-el-SJWLJBAxR4"
 VAPID_SUBJECT = "mailto:hello@fanjam.live"
+# Used to query the star analytics dataset (below) via the Analytics Engine SQL
+# API. This must match the `analytics_engine_datasets` binding.
+CLOUDFLARE_ACCOUNT_ID = "151bc8670b862fa7d694cf7246a2c0dc"
+STAR_ANALYTICS_DATASET = "sparklefish_stars_prod"
 
 [env.prod.route]
 pattern = "api.fanjam.live"
@@ -112,6 +122,12 @@ new_sqlite_classes = ["RefreshCoordinator"]
 [[env.prod.r2_buckets]]
 binding = "ASSETS_BUCKET"
 bucket_name = "sparklefish-assets-prod"
+
+# Anonymous analytics on which events attendees star. See `src/stars.rs`.
+# Datasets are created automatically on first write.
+[[env.prod.analytics_engine_datasets]]
+binding = "STAR_ANALYTICS"
+dataset = "sparklefish_stars_prod"
 
 # This queue is used for sending push notifications. When we're dealing with
 # thousands of concurrent users, this approach is necessary to avoid exceeding

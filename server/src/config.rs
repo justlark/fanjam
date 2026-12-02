@@ -1,6 +1,8 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use anyhow::Context;
+use base64::prelude::*;
 use worker::Env;
 
 use crate::auth;
@@ -8,6 +10,7 @@ use crate::cf;
 use crate::log;
 use crate::neon;
 use crate::push;
+use crate::stars;
 
 struct Config {
     base_domain: String,
@@ -15,6 +18,11 @@ struct Config {
     api_domain: String,
     cloudflare_api_token: cf::ApiToken,
     cloudflare_zone_id: cf::ZoneId,
+    cloudflare_account_id: cf::AccountId,
+    // The Analytics Engine dataset that attendee schedule changes are written to.
+    star_analytics_dataset: String,
+    // The key for hashing sync codes into anonymous schedule IDs.
+    star_analytics_key: stars::StarAnalyticsKey,
     admin_api_token: auth::ApiToken,
     neon_api_token: neon::ApiToken,
     neon_org_id: String,
@@ -49,6 +57,11 @@ pub fn init(env: &Env) -> anyhow::Result<()> {
             api_domain: env.var("API_DOMAIN")?.to_string(),
             cloudflare_api_token: env.secret("CLOUDFLARE_API_TOKEN")?.to_string().into(),
             cloudflare_zone_id: env.secret("CLOUDFLARE_ZONE_ID")?.to_string().into(),
+            cloudflare_account_id: env.var("CLOUDFLARE_ACCOUNT_ID")?.to_string().into(),
+            star_analytics_dataset: env.var("STAR_ANALYTICS_DATASET")?.to_string(),
+            star_analytics_key: parse_star_analytics_key(
+                &env.secret("STAR_ANALYTICS_KEY")?.to_string(),
+            )?,
             admin_api_token: env
                 .secret("ADMIN_API_TOKEN")?
                 .to_string()
@@ -85,6 +98,18 @@ pub fn init(env: &Env) -> anyhow::Result<()> {
         .ok();
 
     Ok(())
+}
+
+fn parse_star_analytics_key(encoded: &str) -> anyhow::Result<stars::StarAnalyticsKey> {
+    let raw = BASE64_STANDARD
+        .decode(encoded)
+        .context("failed to decode star analytics key")?;
+
+    if raw.len() != blake3::KEY_LEN {
+        anyhow::bail!("STAR_ANALYTICS_KEY must be {} bytes.", blake3::KEY_LEN);
+    }
+
+    Ok(raw.into())
 }
 
 fn init_vapid(env: &Env) -> Option<push::VapidKey> {
@@ -134,6 +159,18 @@ pub fn cloudflare_api_token() -> cf::ApiToken {
 
 pub fn cloudflare_zone_id() -> cf::ZoneId {
     get_config().cloudflare_zone_id.clone()
+}
+
+pub fn cloudflare_account_id() -> cf::AccountId {
+    get_config().cloudflare_account_id.clone()
+}
+
+pub fn star_analytics_dataset() -> &'static str {
+    get_config().star_analytics_dataset.as_str()
+}
+
+pub fn star_analytics_key() -> stars::StarAnalyticsKey {
+    get_config().star_analytics_key.clone()
 }
 
 pub fn admin_api_token() -> auth::ApiToken {

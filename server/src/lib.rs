@@ -15,6 +15,7 @@ mod noco;
 mod push;
 mod router;
 mod sql;
+mod stars;
 mod store;
 mod url;
 
@@ -39,6 +40,7 @@ async fn fetch(
         bucket: SendWrapper(env.bucket("ASSETS_BUCKET")?),
         queue: env.queue("PUSH_QUEUE")?,
         coordinator: env.durable_object("REFRESH_COORDINATOR")?,
+        star_analytics: env.analytics_engine("STAR_ANALYTICS")?,
         ctx: Arc::new(ctx),
     };
 

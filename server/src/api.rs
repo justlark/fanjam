@@ -358,3 +358,21 @@ pub struct PutScheduleRequest {
 pub struct GetScheduleResponse {
     pub schedule: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct GetStarsQuery {
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+// Raw rows from the attendee schedule changes dataset, passed through from the Analytics Engine SQL
+// API as-is. Numbers may come back as strings.
+#[derive(Debug, Serialize)]
+pub struct GetStarsResponse {
+    pub rows: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GetAdminEventsResponse {
+    pub events: Vec<noco::Event>,
+}

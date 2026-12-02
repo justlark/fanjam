@@ -6,23 +6,27 @@ use std::{fmt, sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{self, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{ErrorResponse, IntoResponse, NoContent},
     routing::{delete, get, post, put},
 };
-use worker::{Bucket, Cache, Context, ObjectNamespace, Queue, kv::KvStore, send::SendWrapper};
+use worker::{
+    AnalyticsEngineDataset, Bucket, Cache, Context, ObjectNamespace, Queue, kv::KvStore,
+    send::SendWrapper,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{
         Announcement, DeleteSubscriptionRequest, Event, EventCategory, EventLocation, EventPerson,
-        EventTag, File, GetAliasResponse, GetAliasesResponse, GetAnnouncementsResponse,
-        GetConfigResponse, GetCurrentMigrationResponse, GetDomainEnvResponse, GetDomainResponse,
-        GetEventsResponse, GetFilesResponse, GetInfoResponse, GetLinkResponse,
-        GetLocationsResponse, GetPagesResponse, GetPeopleResponse, GetScheduleResponse,
+        EventTag, File, GetAdminEventsResponse, GetAliasResponse, GetAliasesResponse,
+        GetAnnouncementsResponse, GetConfigResponse, GetCurrentMigrationResponse,
+        GetDomainEnvResponse, GetDomainResponse, GetEventsResponse, GetFilesResponse,
+        GetInfoResponse, GetLinkResponse, GetLocationsResponse, GetPagesResponse,
+        GetPeopleResponse, GetScheduleResponse, GetStarsQuery, GetStarsResponse,
         GetVendorPagesResponse, GetVendorsResponse, Link, Location, Page, Person,
         PostApplyMigrationResponse, PostBackupRequest, PostBaseRequest, PostRestoreBackupKind,
         PostRestoreBackupRequest, PutAliasRequest, PutLinkResponse, PutScheduleRequest,
@@ -41,6 +45,7 @@ use crate::{
     kv, log, neon,
     noco::{self, ApiToken, ExistingMigrationState, MigrationState},
     push, sql,
+    stars::{self, Cause, ScheduleId},
     store::{CacheWrite, MigrationChange, Store, claimed_refresh_freshness, refresh_ahead},
     url,
 };
@@ -64,6 +69,7 @@ pub struct AppState {
     pub bucket: SendWrapper<Bucket>,
     pub queue: Queue,
     pub coordinator: ObjectNamespace,
+    pub star_analytics: AnalyticsEngineDataset,
     pub ctx: Arc<Context>,
 }
 
@@ -131,6 +137,8 @@ pub fn new(state: AppState) -> Router {
         .route("/admin/env/{env_name}/cache", delete(delete_cache))
         .route("/admin/env/{env_name}/config", get(get_admin_config))
         .route("/admin/env/{env_name}/config", put(put_admin_config))
+        .route("/admin/env/{env_name}/stars", get(get_stars))
+        .route("/admin/env/{env_name}/events", get(get_admin_events))
         .route("/admin/aliases", get(get_aliases))
         .route("/admin/aliases/{alias_id}", delete(delete_alias))
         .route("/admin/aliases/{alias_id}", put(put_alias))
@@ -730,6 +738,54 @@ async fn delete_cache(
         .map_err(Error::Internal)?;
 
     Ok(NoContent)
+}
+
+// Dump one page of an environment's raw schedule snapshots from Analytics Engine, oldest first. We
+// do the analysis locally.
+#[axum::debug_handler]
+#[worker::send]
+async fn get_stars(
+    State(state): State<Arc<AppState>>,
+    Path(env_name): Path<EnvName>,
+    Query(query): Query<GetStarsQuery>,
+) -> Result<Json<GetStarsResponse>, ErrorResponse> {
+    // Reject environments that don't exist, rather than quietly returning no rows.
+    kv::get_env_id(&state.kv, &env_name)
+        .await
+        .map_err(Error::Internal)?
+        .ok_or(Error::NoEnvId)?;
+
+    let sql = stars::snapshots_query(
+        config::star_analytics_dataset(),
+        &env_name,
+        query.limit.unwrap_or(stars::MAX_SNAPSHOTS_PAGE),
+        query.offset.unwrap_or(0),
+    )
+    .map_err(Error::InvalidEnvName)?;
+
+    let rows = cf::Client::new()
+        .query_analytics(&config::cloudflare_account_id(), &sql)
+        .await
+        .map_err(Error::Internal)?;
+
+    Ok(Json(GetStarsResponse { rows }))
+}
+
+// Dump an environment's events from the persistent cache, so schedule snapshots can be analyzed
+// alongside event names, times, and so on. Reading the cache rather than the user API means this
+// works for password-protected environments.
+#[axum::debug_handler]
+#[worker::send]
+async fn get_admin_events(
+    State(state): State<Arc<AppState>>,
+    Path(env_name): Path<EnvName>,
+) -> Result<Json<GetAdminEventsResponse>, ErrorResponse> {
+    let events = kv::get_cached_events(&state.kv, &env_name)
+        .await
+        .map_err(Error::Internal)?
+        .unwrap_or_default();
+
+    Ok(Json(GetAdminEventsResponse { events }))
 }
 
 #[axum::debug_handler]
@@ -1497,11 +1553,52 @@ async fn put_schedule(
         .map_err(Error::Internal)?
         .ok_or(Error::NoEnvId)?;
 
+    // Read the previous copy so we only record a snapshot when the schedule actually changed. Fewer
+    // writes means Analytics Engine is less likely to sample them.
+    let previous = read_schedule_for_analytics(&state, &env_name, &sync_code).await;
+
     kv::put_schedule(&state.kv, &env_name, &sync_code, &body.schedule)
         .await
         .map_err(Error::Internal)?;
 
+    let events = stars::normalize(&body.schedule);
+
+    // If we couldn't read the previous copy, record a snapshot anyway. A redundant snapshot is
+    // harmless, but a missing one isn't.
+    let changed = previous.is_none_or(|previous| stars::normalize(&previous) != events);
+
+    if changed {
+        stars::record_snapshot(
+            &state.star_analytics,
+            &env_name,
+            &ScheduleId::new(config::star_analytics_key(), &env_name, &sync_code),
+            &events,
+            Cause::Update,
+        );
+    }
+
     Ok(NoContent)
+}
+
+// The schedule currently stored under a sync code, for working out whether it changed. A missing
+// schedule is empty. `None` means we couldn't read it.
+async fn read_schedule_for_analytics(
+    state: &AppState,
+    env_name: &EnvName,
+    sync_code: &SyncCode,
+) -> Option<Vec<String>> {
+    match kv::get_schedule(&state.kv, env_name, sync_code).await {
+        Ok(schedule) => Some(schedule.unwrap_or_default()),
+        Err(err) => {
+            log::warn(log::Message {
+                id: log::Id::StarAnalyticsReadFailed,
+                env: env_name.into(),
+                msg: &format!("Failed reading the previous schedule for star analytics: {err}"),
+            });
+
+            None
+        }
+    }
 }
 
 #[axum::debug_handler]
@@ -1537,9 +1634,27 @@ async fn delete_schedule(
         .map_err(Error::Internal)?
         .ok_or(Error::NoEnvId)?;
 
+    // Record the discarded schedule as empty from now on. When a device abandons its code to join
+    // another device's sync link, its stars are merged into the joined schedule, so counting them
+    // under the old code as well would count the same attendee twice.
+    let previous = read_schedule_for_analytics(&state, &env_name, &sync_code).await;
+
     kv::delete_schedule(&state.kv, &env_name, &sync_code)
         .await
         .map_err(Error::Internal)?;
+
+    // Skip the snapshot only if we know there was nothing to discard.
+    let was_empty = previous.is_some_and(|previous| previous.is_empty());
+
+    if !was_empty {
+        stars::record_snapshot(
+            &state.star_analytics,
+            &env_name,
+            &ScheduleId::new(config::star_analytics_key(), &env_name, &sync_code),
+            &[],
+            Cause::Discard,
+        );
+    }
 
     Ok(NoContent)
 }

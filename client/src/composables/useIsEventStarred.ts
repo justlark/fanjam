@@ -58,14 +58,17 @@ const useIsEventStarred = (eventId: Ref<string | undefined>) => {
         starredEvents.value = new Set([...starredEvents.value, eventId.value]);
 
         toast.add(addStarToastMessage);
-        umami.track("star-event", { event_id: eventId.value });
+        // The event ID is deliberately left out. Umami ties events to the
+        // visitor's session, so it could reconstruct individual schedules. The
+        // server records schedule changes anonymously instead.
+        umami.track("star-event");
       } else {
         const newSet = new Set(starredEvents.value);
         newSet.delete(eventId.value);
         starredEvents.value = newSet;
 
         toast.add(removeStarToastMessage);
-        umami.track("unstar-event", { event_id: eventId.value });
+        umami.track("unstar-event");
       }
     },
   });

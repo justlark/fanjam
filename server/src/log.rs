@@ -184,6 +184,10 @@ ids! {
     RequestFailedDeleteBase => "request-failed/delete-base",
     RequestFailedNocoMigration => "request-failed/noco-migration",
     RequestFailedRefreshBlockedByBackoff => "request-failed/refresh-blocked-by-backoff",
+
+    StarAnalyticsReadFailed => "star-analytics-read-failed",
+    StarAnalyticsTruncated => "star-analytics-truncated",
+    StarAnalyticsWriteFailed => "star-analytics-write-failed",
 }
 
 impl fmt::Display for Id {
