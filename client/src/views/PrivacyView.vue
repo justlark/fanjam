@@ -27,7 +27,7 @@ import Divider from "primevue/divider";
           FanJam uses <a href="https://umami.is/" target="_blank">Umami</a>—an open-source analytics
           solution—to collect anonymized data about convention attendees. We host our own Umami
           instance in our own cloud account; data is not sent to third-party analytics providers.
-          The data we collect include information about the user's browser, device, operating
+          The data we collect includes information about the user's browser, device, operating
           system, and approximate location (city). Umami does not store IP addresses. Each visitor
           is given a unique identifier to track their usage across sessions. These identifiers
           rotate monthly, which limits the time period over which Umami can know that two visits
