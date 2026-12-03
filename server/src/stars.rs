@@ -75,11 +75,6 @@ impl ScheduleId {
     }
 }
 
-// The version of the snapshot data point layout, stored in `double2`. Bump it if the layout
-// changes, so the export can tell the formats apart. Data points from before snapshots have no
-// `double2`, which Analytics Engine reads as 0.
-const SNAPSHOT_VERSION: u32 = 1;
-
 // Analytics Engine accepts at most this many bytes of blobs per data point, across all blobs.
 const MAX_BLOB_BYTES: usize = 16 * 1024;
 
@@ -131,11 +126,26 @@ pub fn snapshots_query(
     let limit = limit.min(MAX_SNAPSHOTS_PAGE);
 
     Ok(format!(
-        "SELECT toUnixTimestamp(timestamp) AS ts, index1 AS schedule, blob2 AS cause, \
-         blob3 AS events, double1 AS size, _sample_interval AS sample_interval \
-         FROM {dataset} WHERE blob1 = '{env}' AND double2 = {SNAPSHOT_VERSION} \
-         ORDER BY ts, schedule \
-         LIMIT {limit} OFFSET {offset}"
+        r#"
+        SELECT
+            toUnixTimestamp(timestamp) AS ts,
+            index1 AS schedule,
+            blob2 AS cause,
+            blob3 AS events,
+            double1 AS size,
+            _sample_interval AS sample_interval
+        FROM
+            {dataset}
+        WHERE
+            blob1 = '{env}'
+        ORDER BY
+            ts,
+            schedule
+        LIMIT
+            {limit}
+        OFFSET
+            {offset}
+        "#
     ))
 }
 
@@ -207,7 +217,6 @@ pub fn record_snapshot(
         .add_blob(cause)
         .add_blob(encoded.as_str())
         .add_double(events.len() as f64)
-        .add_double(f64::from(SNAPSHOT_VERSION))
         .build();
 
     if let Err(err) = dataset.write_data_point(&point) {

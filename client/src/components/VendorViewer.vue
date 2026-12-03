@@ -82,17 +82,17 @@ const vendorHeadingId = useId();
           {{ vendor.name }}
         </h2>
       </div>
-      <span
-        v-if="websiteUrl"
-        class="mx-auto flex gap-2 justify-center text-lg"
-        data-testid="vendor-viewer-website"
-      >
-        <SimpleIcon icon="box-arrow-up-right" label="External Link" />
-        <a :href="websiteUrl.href" target="_blank" class="text-link-sm">
-          {{ websiteUrl.hostname }}
-        </a>
-      </span>
       <div class="px-6">
+        <div
+          v-if="websiteUrl"
+          class="mx-auto flex gap-2 justify-start text-lg"
+          data-testid="vendor-viewer-website"
+        >
+          <SimpleIcon icon="box-arrow-up-right" label="External Link" />
+          <a :href="websiteUrl.href" target="_blank" class="text-link-sm">
+            {{ websiteUrl.hostname }}
+          </a>
+        </div>
         <div
           id="document"
           v-if="descriptionHtml && vendor?.description?.trim() !== ''"
