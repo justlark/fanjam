@@ -87,16 +87,16 @@ onMounted(() => {
             src="https://static.fanjam.live/guide-fanjam-pwa-install-screenshot.png"
             alt="A screenshot of the FanJam app in Chrome"
           />
+          <p>
+            If you want to customize FanJam to use your con's logo as the app icon when it's
+            installed on a phone, let us know; that's something we set up for you on our end.
+          </p>
           <h2 id="event-descriptions">Writing event descriptions</h2>
           <p>
             In the dashboard, all the talks, panels, presentations, shows, etc. at your convention
             are called "Events". You can give each event a <em>Description</em>, which supports rich
             text formatting. For more control over how events appear in the app, you can also give
             them a shorter <em>Summary</em>, but this is optional.
-          </p>
-          <p>
-            If you want to customize FanJam to use your con's logo as the app icon when it's
-            installed on a phone, let us know; that's something we set up for you on our end.
           </p>
           <h2 id="day-rollover">Deciding when days roll over</h2>
           <p>
