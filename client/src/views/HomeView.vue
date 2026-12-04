@@ -54,6 +54,7 @@ const staticDomain = `https://${import.meta.env.VITE_STATIC_HOST as string}`;
                 {{ "" }}Have as many organizers in the app as you want, with controllable access
                 permissions. No per-seat pricing.
               </li>
+              <li>Restrict access to your app with a password.</li>
               <li>Share internal comments and notes with your other organizers.</li>
               <li>Import your data from another system. No repetitive data entry.</li>
               <li>Host the app under your own domain.</li>
@@ -106,7 +107,7 @@ const staticDomain = `https://${import.meta.env.VITE_STATIC_HOST as string}`;
               <li>Works on iOS, Android, and desktop.</li>
               <li>There's no app to install.</li>
               <li>You don't need to make an account.</li>
-              <li>We don't collect your data.</li>
+              <li>We don't collect your personal data.</li>
               <li>Works completely offline.</li>
             </ul>
           </template>
