@@ -32,7 +32,7 @@ const conName = computed(() => info.value?.name || "FanJam");
 </script>
 
 <template>
-  <div class="mt-8 text-center flex flex-col gap-10 px-6" data-testid="info-page">
+  <div class="my-8 text-center flex flex-col gap-10 px-6" data-testid="info-page">
     <div class="flex flex-col items-center gap-4">
       <h1 class="text-3xl" data-testid="info-page-name">{{ conName }}</h1>
       <span v-if="websiteUrl" class="flex gap-2 text-lg" data-testid="info-page-website">
