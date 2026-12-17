@@ -51,7 +51,7 @@
   },
   {
     "key": "feedback_url",
-    "help": "The target URL for the feedback link.",
+    "help": "The target URL for the feedback link. Relative URLs are resolved against the current environment's base URL.",
     "sensitive": false
   },
   {

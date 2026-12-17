@@ -702,6 +702,26 @@ export default {
     }
 
     const response = await env.ASSETS.fetch(request);
+
+    // Build assets are never HTML. If one is missing (e.g. while a deploy is
+    // still propagating to all CDN edge locations), the SPA fallback would
+    // return the `index.html` with a 200 OK, and the service worker would
+    // precache it under the asset's URL. Because the service worker is caching
+    // an HTML file as a JS file, the browser reports it as "corrupted",
+    // leaving the app on a black screen until that user clears their cache.
+    //
+    // Returning a 404 Not Found makes the precache install fail instead, so
+    // the browser keeps the old service worker and retries later.
+    //
+    // These prefixes must cover everything the service worker precaches; see
+    // `globPatterns` and `includeAssets` in `vite.config.ts`.
+    if (/^\/(?:assets|icons)\//.test(requestUrl.pathname) && isHtmlResponse(response)) {
+      return new Response("Not found", {
+        status: 404,
+        headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+      });
+    }
+
     let newResponse = cloneResponseWithHeaders(response, {});
 
     if (!onDefaultHostname && envId === undefined && isHtmlResponse(newResponse)) {
