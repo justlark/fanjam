@@ -66,7 +66,7 @@ pub fn init(env: &Env) -> anyhow::Result<()> {
                 .secret("ADMIN_API_TOKEN")?
                 .to_string()
                 .as_str()
-                .try_into()?,
+                .parse()?,
             neon_api_token: env.secret("NEON_API_TOKEN")?.to_string().into(),
             neon_org_id: env.secret("NEON_ORG_ID")?.to_string(),
             neon_default_branch_name: env.secret("NEON_DEFAULT_BRANCH_NAME")?.to_string(),
@@ -88,7 +88,7 @@ pub fn init(env: &Env) -> anyhow::Result<()> {
             noco_webhook_token: env
                 .secret("NOCO_WEBHOOK_TOKEN")
                 .ok()
-                .and_then(|s| auth::ApiToken::try_from(s.to_string().as_str()).ok()),
+                .and_then(|s| s.to_string().parse().ok()),
             version_id: env
                 .get_binding::<worker::WorkerVersionMetadata>("CF_VERSION_METADATA")
                 .ok()

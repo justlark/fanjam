@@ -129,8 +129,9 @@ pub async fn put_id_env(kv: &KvStore, env_id: &EnvId, env_name: &EnvName) -> any
     Ok(())
 }
 
+// Look up an environment by its canonical ID only, ignoring aliases.
 #[worker::send]
-pub async fn get_id_env(kv: &KvStore, env_id: &EnvId) -> anyhow::Result<Option<EnvName>> {
+async fn get_canonical_id_env(kv: &KvStore, env_id: &EnvId) -> anyhow::Result<Option<EnvName>> {
     let maybe_env_name = kv
         .get(&id_env_key(env_id))
         .text()
@@ -146,6 +147,43 @@ pub async fn get_id_env(kv: &KvStore, env_id: &EnvId) -> anyhow::Result<Option<E
     }
 
     return Ok(None);
+}
+
+// An alias can point to an ID that has itself since been replaced by another alias, so we follow
+// the chain. This limit is only here to stop us from following a cycle forever.
+const MAX_ALIAS_HOPS: usize = 5;
+
+// Resolve an environment ID or an alias to the environment and its canonical ID.
+//
+// A canonical ID always wins over an alias with the same name, and costs no more KV reads than if
+// aliases didn't exist.
+#[worker::send]
+pub async fn resolve_env_id(
+    kv: &KvStore,
+    env_id: &EnvId,
+) -> anyhow::Result<Option<(EnvId, EnvName)>> {
+    let mut current = env_id.clone();
+
+    for _ in 0..=MAX_ALIAS_HOPS {
+        if let Some(env_name) = get_canonical_id_env(kv, &current).await? {
+            return Ok(Some((current, env_name)));
+        }
+
+        match get_alias_id(kv, &current).await? {
+            Some(target) => current = target,
+            None => return Ok(None),
+        }
+    }
+
+    Ok(None)
+}
+
+// Get the environment for an environment ID or an alias.
+#[worker::send]
+pub async fn get_id_env(kv: &KvStore, env_id: &EnvId) -> anyhow::Result<Option<EnvName>> {
+    Ok(resolve_env_id(kv, env_id)
+        .await?
+        .map(|(_, env_name)| env_name))
 }
 
 #[worker::send]

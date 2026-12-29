@@ -15,14 +15,13 @@ type EnvContext =
       envId: string;
     };
 
-const readMetaTag = (): string | undefined => {
-  if (typeof document === "undefined") return undefined;
-  const meta = document.querySelector<HTMLMetaElement>('meta[name="fanjam-env"]');
+export const readEnvIdMeta = (doc: Document): string | undefined => {
+  const meta = doc.querySelector<HTMLMetaElement>('meta[name="fanjam-env"]');
   return meta?.content || undefined;
 };
 
 const detect = (): EnvContext => {
-  const envId = readMetaTag();
+  const envId = typeof document === "undefined" ? undefined : readEnvIdMeta(document);
   return envId ? { mode: "custom", envId } : { mode: "default" };
 };
 

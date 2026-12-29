@@ -290,8 +290,9 @@ async fn put_link(
             .await
             .map_err(Error::Internal)?;
 
-        // The old ID stops resolving, but its cached `/apps/{env_id}/config` entry would keep
-        // answering for the rest of the TTL. Drop it so the switchover is clean.
+        // The old ID stops resolving (unless it's made an alias), but its cached
+        // `/apps/{env_id}/config` entry would keep answering for the rest of the TTL. Drop it so
+        // the switchover is clean.
         purge_env_cache(&env_name).await;
     }
 
@@ -319,27 +320,47 @@ async fn get_aliases(
     }))
 }
 
+// The environment an alias resolves to before we change it, so we can purge the responses cached
+// under the alias afterwards. Best-effort, like the purge itself.
+async fn env_before_alias_change(state: &AppState, alias_id: &EnvId) -> Option<EnvName> {
+    kv::get_id_env(&state.kv, alias_id).await.ok().flatten()
+}
+
 #[axum::debug_handler]
+#[worker::send]
 async fn delete_alias(
     State(state): State<Arc<AppState>>,
     Path(alias_id): Path<EnvId>,
 ) -> Result<NoContent, ErrorResponse> {
+    let previous_env = env_before_alias_change(&state, &alias_id).await;
+
     kv::delete_alias_id(&state.kv, &alias_id)
         .await
         .map_err(Error::Internal)?;
+
+    if let Some(env_name) = previous_env {
+        purge_env_cache(&env_name).await;
+    }
 
     Ok(NoContent)
 }
 
 #[axum::debug_handler]
+#[worker::send]
 async fn put_alias(
     State(state): State<Arc<AppState>>,
     Path(alias_id): Path<EnvId>,
     Json(body): Json<PutAliasRequest>,
 ) -> Result<NoContent, ErrorResponse> {
+    let previous_env = env_before_alias_change(&state, &alias_id).await;
+
     kv::put_alias_id(&state.kv, &alias_id, &EnvId::from(body.env_id))
         .await
         .map_err(Error::Internal)?;
+
+    if let Some(env_name) = previous_env {
+        purge_env_cache(&env_name).await;
+    }
 
     Ok(NoContent)
 }
@@ -1335,7 +1356,7 @@ async fn get_config(
         return Ok(response);
     }
 
-    let env_name = kv::get_id_env(&state.kv, &env_id)
+    let (canonical_env_id, env_name) = kv::resolve_env_id(&state.kv, &env_id)
         .await
         .map_err(Error::Internal)?
         .ok_or(Error::NoEnvId)?;
@@ -1352,6 +1373,7 @@ async fn get_config(
     let ttl = cache::cache_ttl(&config);
 
     let body = Json(GetConfigResponse {
+        env_id: canonical_env_id.to_string(),
         app_domain,
         timezone: config.timezone,
         day_cutoff_time: config.day_cutoff_time,

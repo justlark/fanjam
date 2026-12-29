@@ -17,7 +17,7 @@ wasm-opt = false
 crate-type = ["cdylib"]
 
 [dependencies]
-worker = { version = "0.9.0", features = [
+worker = { version = "0.10.0", features = [
   'http',
   'axum',
   'tokio-postgres',

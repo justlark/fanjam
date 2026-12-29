@@ -311,6 +311,8 @@ pub struct GetVendorPagesResponse {
 
 #[derive(Debug, Serialize)]
 pub struct GetConfigResponse {
+    // The canonical environment ID, which differs from the requested one if that was an alias.
+    pub env_id: String,
     pub app_domain: Option<String>,
     pub timezone: Option<String>,
     pub day_cutoff_time: Option<String>,

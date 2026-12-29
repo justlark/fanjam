@@ -101,6 +101,8 @@ interface RawAlias {
 }
 
 interface RawConfig {
+  // Absent on responses from a server predating this field.
+  env_id?: string;
   timezone: string | null;
   day_cutoff_time: string | null;
   local_cache_max_age: number | null;
@@ -256,6 +258,9 @@ export interface Info {
 }
 
 export interface Config {
+  // The canonical env ID, which differs from the requested one if that was an
+  // alias.
+  canonicalEnvId?: string;
   timezone?: string;
   dayCutoffTime?: string;
   localCacheMaxAge?: number;
@@ -674,6 +679,7 @@ const getConfig = async (envId: string): Promise<ApiResult<Config>> => {
   const rawConfig: RawConfig = await response.json();
 
   const config: Config = {
+    canonicalEnvId: rawConfig.env_id,
     timezone: rawConfig.timezone ?? undefined,
     dayCutoffTime: rawConfig.day_cutoff_time ?? undefined,
     localCacheMaxAge: rawConfig.local_cache_max_age ?? undefined,

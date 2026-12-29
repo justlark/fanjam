@@ -32,6 +32,7 @@ import useEnvId from "./useEnvId";
 import useScheduleSync from "./useScheduleSync";
 import { onIdle } from "@/utils/idle";
 import { cacheAppShell, prefetchFiles } from "@/utils/prefetch";
+import { reloadIfAppShellStale } from "@/utils/staleShell";
 import { useAppPath } from "./useAppUrl";
 
 export type FetchResult<T> =
@@ -237,7 +238,18 @@ const useRemoteDataInner = <T, S>({
       ? { status: "success", value: fetchApiResult.value }
       : { status: "error", code: fetchApiResult.code };
 
-    if (fetchResult.status === "error" && fetchResult.code === 404) {
+    if (
+      envContext.mode === "custom" &&
+      fetchResult.status === "error" &&
+      fetchResult.code === 404
+    ) {
+      // When using a custom domain, the env ID is baked into the page by the
+      // client worker. If it's changed server-side, we need to reload the page.
+      // Whether the old env ID is now an alias makes no difference.
+      if (!(await reloadIfAppShellStale())) {
+        result.value = { status: "error", code: fetchResult.code };
+      }
+    } else if (fetchResult.status === "error" && fetchResult.code === 404) {
       // If the API request returned a 404, that may mean the environment ID
       // has changed. Check if the current environment ID is an alias, in which
       // case we need to redirect.
@@ -259,21 +271,14 @@ const useRemoteDataInner = <T, S>({
           setItem(key, currentStoredValue);
         }
 
-        if (envContext.mode === "custom") {
-          // When using a custom domain, the env ID is baked into the DOM by
-          // the client worker. If the env ID changes server-side, we need to reload the
-          // page.
-          window.location.reload();
-        } else {
-          await router.push({
-            name: route.name as string,
-            params: {
-              ...route.params,
-              envId: aliasResult.value,
-            },
-            query: route.query,
-          });
-        }
+        await router.push({
+          name: route.name as string,
+          params: {
+            ...route.params,
+            envId: aliasResult.value,
+          },
+          query: route.query,
+        });
       } else {
         // This environment ID is not a valid alias; it just doesn't exist.
         result.value = { status: "error", code: fetchResult.code };
@@ -841,12 +846,47 @@ const useRemoteConfig: DataSource<Readonly<Ref<Config | undefined>>> = (
   envId: MaybeRefOrGetter<string>,
   fetchPolicy: FetchPolicy,
 ) => {
+  const route = useRoute();
+  const router = useRouter();
+
+  // The client worker normally redirects aliases to the canonical env ID before
+  // the app loads. This covers the case where it couldn't, because the API was
+  // slow or the service worker served a cached app shell. Otherwise, we'd store
+  // the user's stars and such under the alias.
+  //
+  // On a custom domain, the env ID comes from the page rather than the URL, so
+  // being on an alias means we have an outdated copy of the page.
+  const fetchConfig = async (): Promise<ApiResult<Config>> => {
+    const requestedEnvId = toValue(envId);
+    const result = await api.getConfig(requestedEnvId);
+    const canonicalEnvId = result.ok ? result.value.canonicalEnvId : undefined;
+
+    if (
+      canonicalEnvId !== undefined &&
+      canonicalEnvId !== requestedEnvId &&
+      // The user may have navigated elsewhere in the meantime.
+      toValue(envId) === requestedEnvId
+    ) {
+      if (envContext.mode === "custom") {
+        void reloadIfAppShellStale();
+      } else {
+        void router.replace({
+          name: route.name as string,
+          params: { ...route.params, envId: canonicalEnvId },
+          query: route.query,
+        });
+      }
+    }
+
+    return result;
+  };
+
   const { key, reload, invalidate } = useRemoteDataInner<Config, StoredConfig>({
     key: "config",
     instance: toRef(envId),
     fetchPolicy,
     result: configRef,
-    fetcher: () => api.getConfig(toValue(envId)),
+    fetcher: fetchConfig,
     toCache: (data) => ({
       timezone: data.timezone,
       day_cutoff_time: data.dayCutoffTime,

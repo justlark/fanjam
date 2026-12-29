@@ -119,6 +119,9 @@ const getFiles = async (apiDomain: string, envId: string): Promise<Array<File>> 
 };
 
 interface AppConfig {
+  // The canonical env ID, which differs from the requested one if that was an
+  // alias. Absent on responses from a server predating this field.
+  env_id?: string;
   app_domain?: string;
   use_custom_icon: boolean;
   favicon_name?: string;
@@ -576,6 +579,25 @@ const isHtmlResponse = (response: Response): boolean => {
   return contentType.toLowerCase().split(";")[0].trim() == "text/html";
 };
 
+// Fetch from the CDN, ignoring any version of the file the browser already has.
+//
+// We rewrite the HTML with data that can change without a new deployment, like
+// the env ID. The CDN only knows about the original `index.html`, so if we
+// passed on conditional requests, it would answer with a 304 Not Modified, and
+// the browser would keep using a page with outdated data.
+const fetchAssetUnconditionally = async (request: Request, env: Env): Promise<Response> => {
+  const headers = new Headers(request.headers as unknown as HeadersInit);
+  headers.delete("If-None-Match");
+  headers.delete("If-Modified-Since");
+
+  return await env.ASSETS.fetch(request.url, {
+    method: request.method,
+    headers,
+    // Pass redirects (e.g. from `/index.html` to `/`) on to the browser.
+    redirect: "manual",
+  });
+};
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const requestUrl = new URL(request.url);
@@ -674,6 +696,25 @@ export default {
           },
         });
       }
+
+      // If this is an alias, redirect to the canonical env ID. We compare the
+      // paths as they'd appear in the URL, rather than the IDs, so that a
+      // difference in percent-encoding can't cause a redirect loop.
+      if (config.env_id) {
+        const target = new URL(requestUrl);
+        const remainingPath = requestUrl.pathname.slice(`/app/${envId}`.length);
+        target.pathname = `/app/${encodeURIComponent(config.env_id)}${remainingPath}`;
+
+        if (target.pathname !== requestUrl.pathname) {
+          return new Response(null, {
+            status: 301,
+            headers: {
+              Location: target.toString(),
+              "Cache-Control": "no-cache",
+            },
+          });
+        }
+      }
     }
 
     // If this is the URL of a NocoDB attachment, get its signed URL and return
@@ -701,7 +742,13 @@ export default {
       }
     }
 
-    const response = await env.ASSETS.fetch(request);
+    // Anything that isn't a build asset could turn out to be HTML, because of the
+    // SPA fallback.
+    const isBuildAsset = /^\/(?:assets|icons)\//.test(requestUrl.pathname);
+
+    const response = isBuildAsset
+      ? await env.ASSETS.fetch(request)
+      : await fetchAssetUnconditionally(request, env);
 
     // Build assets are never HTML. If one is missing (e.g. while a deploy is
     // still propagating to all CDN edge locations), the SPA fallback would
@@ -715,7 +762,7 @@ export default {
     //
     // These prefixes must cover everything the service worker precaches; see
     // `globPatterns` and `includeAssets` in `vite.config.ts`.
-    if (/^\/(?:assets|icons)\//.test(requestUrl.pathname) && isHtmlResponse(response)) {
+    if (isBuildAsset && isHtmlResponse(response)) {
       return new Response("Not found", {
         status: 404,
         headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
@@ -741,6 +788,13 @@ export default {
       for (const [key, value] of Object.entries(appHeaders)) {
         newResponse.headers.set(key, value);
       }
+    }
+
+    // These describe the original `index.html`, not the page we're about to
+    // generate from it. See `fetchAssetUnconditionally`.
+    if (isHtmlResponse(newResponse)) {
+      newResponse.headers.delete("ETag");
+      newResponse.headers.delete("Last-Modified");
     }
 
     // Make sure we only rewrite HTML responses.

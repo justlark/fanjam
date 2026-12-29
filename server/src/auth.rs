@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use anyhow::Context;
 use axum::{
     body::Body,
@@ -23,13 +25,14 @@ impl From<Vec<u8>> for ApiToken {
     }
 }
 
-impl TryFrom<&str> for ApiToken {
-    type Error = anyhow::Error;
+impl FromStr for ApiToken {
+    type Err = anyhow::Error;
 
-    fn try_from(token: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bytes = BASE64_STANDARD
-            .decode(token)
+            .decode(s)
             .context("failed to decode admin API token")?;
+
         Ok(Self::from(bytes))
     }
 }
@@ -47,7 +50,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<ApiToken> {
         .to_str()
         .ok()?
         .strip_prefix(BEARER_PREFIX)
-        .and_then(|token| ApiToken::try_from(token).ok())
+        .and_then(|token| token.parse().ok())
 }
 
 // Check a bearer token against the app passwords configured for an environment. When there are no
